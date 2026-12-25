@@ -72,20 +72,50 @@ export function createRelayClient(options: RelayClientOptions) {
   let reconnectDelay = initialReconnectMs;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function pairWithClientKey(clientPubKey: string): boolean {
-    if (!session || !isValidX25519Key(clientPubKey)) return false;
-    aesKey = deriveSessionAesKey({
-      myPrivKey: session.bridgePrivKey,
-      peerPubKey: clientPubKey,
-      myPubKey: session.bridgePubKey,
-      roomId: session.roomId,
-    });
-    if (session.clientPubKey !== clientPubKey) {
+  type PairResult = "paired" | "same" | "rejected";
+
+  function pairWithClientKey(
+    clientPubKey: string,
+    opts: { resetClientSeq?: boolean } = {},
+  ): PairResult {
+    if (!session || !isValidX25519Key(clientPubKey)) {
+      options.onError?.("Rejected invalid relay client X25519 public key");
+      return "rejected";
+    }
+    if (session.clientPubKey && session.clientPubKey !== clientPubKey) {
+      options.onError?.(
+        "Rejected relay client public key change for already-paired room",
+      );
+      return "rejected";
+    }
+    if (aesKey && session.clientPubKey === clientPubKey) {
+      if (opts.resetClientSeq) lastClientSeq = -1;
+      return "same";
+    }
+    let derived: Buffer;
+    try {
+      derived = deriveSessionAesKey({
+        myPrivKey: session.bridgePrivKey,
+        peerPubKey: clientPubKey,
+        myPubKey: session.bridgePubKey,
+        roomId: session.roomId,
+      });
+    } catch (err) {
+      options.onError?.(
+        err instanceof Error
+          ? err.message
+          : "Rejected weak or invalid relay client X25519 key",
+      );
+      return "rejected";
+    }
+    aesKey = derived;
+    const isFirstPair = !session.clientPubKey;
+    if (isFirstPair) {
       session = { ...session, clientPubKey };
       saveRelaySession(session, sessionPath);
     }
     lastClientSeq = -1;
-    return true;
+    return isFirstPair ? "paired" : "same";
   }
 
   function sendEncrypted(payload: unknown): boolean {
@@ -121,12 +151,27 @@ export function createRelayClient(options: RelayClientOptions) {
     if (msg.type === "client_hello" || msg.type === "peer_state") {
       const peerKey =
         msg.clientPublicKey ?? msg.clientPubKey ?? msg.publicKey ?? undefined;
-      const newlyPaired =
-        typeof peerKey === "string" ? pairWithClientKey(peerKey) : false;
+      let pairResult: PairResult | null = null;
+      if (peerKey !== undefined) {
+        if (typeof peerKey !== "string") {
+          options.onError?.("Rejected non-string relay client public key");
+          return;
+        }
+        pairResult = pairWithClientKey(peerKey, {
+          resetClientSeq: msg.type === "client_hello",
+        });
+        if (pairResult === "rejected") return;
+      }
       const online = Boolean(
         msg.clientOnline ?? msg.clientConnected ?? msg.online ?? msg.connected,
       );
-      if (newlyPaired || (online && aesKey)) sendSnapshot();
+      if (
+        pairResult === "paired" ||
+        (msg.type === "client_hello" && aesKey) ||
+        (online && aesKey)
+      ) {
+        sendSnapshot();
+      }
       return;
     }
 

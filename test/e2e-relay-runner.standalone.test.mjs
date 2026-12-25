@@ -246,4 +246,127 @@ describe("agentdeck-bridge v0.3.0 standalone Node 22 suite", () => {
     assert.equal(r2.status, 200);
     assert.equal(r2.body.approval.status, "approved");
   });
+
+  it("enforces TOFU client key pinning, rejects weak X25519 keys, and preserves seq across peer_state", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentdeck-ws-tofu-"));
+    tempDirs.push(dir);
+    const sessionPath = join(dir, "relay-session.json");
+
+    const relay = await startMockRelayServer();
+    relays.push(relay);
+
+    const bridge = createBridgeServer({
+      port: 0,
+      hostnameLabel: "ws-tofu",
+      relayUrl: relay.url,
+      relaySessionPath: sessionPath,
+    });
+    handles.push(bridge);
+    const { url } = await bridge.start();
+    await relay.waitForBridgeSocket();
+
+    // Low-order all-zero X25519 key must be rejected without crashing or pairing.
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: "A".repeat(43),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const pairBefore = await (await fetch(`${url}/v1/pairing`)).json();
+    assert.equal(pairBefore.clientPaired, false);
+
+    const saved = JSON.parse(readFileSync(sessionPath, "utf8"));
+    const clientKeys = generateX25519KeyPair();
+    const clientAes = deriveSessionAesKey({
+      myPrivKey: clientKeys.privateKey,
+      peerPubKey: saved.bridgePubKey,
+      myPubKey: clientKeys.publicKey,
+      roomId: saved.roomId,
+    });
+
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: clientKeys.publicKey,
+    });
+    const snapEnv = await relay.waitForBridgeFrame((m) => m.type === "e2e");
+    const snap = JSON.parse(
+      decryptE2eEnvelope({ aesKey: clientAes, envelope: snapEnv }),
+    );
+    assert.equal(snap.kind, "snapshot");
+
+    const legit1 = await relay.sendEncryptedRpc({
+      aesKey: clientAes,
+      roomId: saved.roomId,
+      seq: 1,
+      reqId: "legit-1",
+      method: "POST",
+      path: "/v1/demo-gate",
+      body: { repo: "legit-seq1" },
+    });
+    assert.equal(legit1.status, 202);
+
+    // Compromised relay tries to swap in an attacker X25519 key and forge seq 1.
+    const attackerKeys = generateX25519KeyPair();
+    const attackerAes = deriveSessionAesKey({
+      myPrivKey: attackerKeys.privateKey,
+      peerPubKey: saved.bridgePubKey,
+      myPubKey: attackerKeys.publicKey,
+      roomId: saved.roomId,
+    });
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: attackerKeys.publicKey,
+    });
+    relay.sendToBridge(
+      encryptE2eEnvelope({
+        aesKey: attackerAes,
+        roomId: saved.roomId,
+        sender: "client",
+        seq: 1,
+        plaintext: JSON.stringify({
+          kind: "rpc_request",
+          reqId: "attacker-1",
+          method: "POST",
+          path: "/v1/demo-gate",
+          body: { repo: "attacker-hijack" },
+        }),
+      }),
+    );
+
+    // peer_state presence update must not reset lastClientSeq for replay attacks.
+    relay.sendToBridge({
+      type: "peer_state",
+      clientPublicKey: clientKeys.publicKey,
+      clientOnline: true,
+    });
+    relay.sendToBridge(
+      encryptE2eEnvelope({
+        aesKey: clientAes,
+        roomId: saved.roomId,
+        sender: "client",
+        seq: 1,
+        plaintext: JSON.stringify({
+          kind: "rpc_request",
+          reqId: "replay-1",
+          method: "POST",
+          path: "/v1/demo-gate",
+          body: { repo: "replayed-seq1" },
+        }),
+      }),
+    );
+
+    const snap2 = await relay.sendEncryptedRpc({
+      aesKey: clientAes,
+      roomId: saved.roomId,
+      seq: 2,
+      reqId: "legit-2",
+      method: "GET",
+      path: "/v1/snapshot",
+    });
+    assert.equal(snap2.status, 200);
+    assert.equal(snap2.body.pendingApprovals.length, 1);
+    assert.equal(snap2.body.pendingApprovals[0].repo, "legit-seq1");
+
+    const persisted = JSON.parse(readFileSync(sessionPath, "utf8"));
+    assert.equal(persisted.clientPubKey, clientKeys.publicKey);
+  });
 });
