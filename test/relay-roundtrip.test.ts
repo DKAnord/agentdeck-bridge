@@ -9,6 +9,7 @@ import {
   decryptE2eEnvelope,
   deriveSessionAesKey,
   type E2eEnvelope,
+  encryptE2eEnvelope,
   generateX25519KeyPair,
 } from "../src/e2e-crypto.ts";
 import { type BridgeServerHandle, createBridgeServer } from "../src/server.ts";
@@ -135,5 +136,136 @@ describe("agentdeck-bridge v0.3.0 WebSocket Cloud Relay roundtrip", () => {
     };
     expect(persistedAfter.clientPubKey).toBe(clientKeys.publicKey);
     expect(statSync(sessionPath).mode & 0o777).toBe(0o600);
+  });
+
+  it("enforces TOFU client key pinning, rejects weak X25519 keys, and preserves seq across peer_state", async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), "agentdeck-relay-tofu-"));
+    tempDirs.push(sessionDir);
+    const sessionPath = join(sessionDir, "relay-session.json");
+
+    const relay = await startMockRelayServer();
+    relays.push(relay);
+
+    const bridge = createBridgeServer({
+      port: 0,
+      hostnameLabel: "relay-tofu",
+      relayUrl: relay.url,
+      relaySessionPath: sessionPath,
+    });
+    handles.push(bridge);
+    const { url } = await bridge.start();
+    await relay.waitForBridgeSocket();
+
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: "A".repeat(43),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const pairBefore = (await (await fetch(`${url}/v1/pairing`)).json()) as {
+      clientPaired: boolean;
+    };
+    expect(pairBefore.clientPaired).toBe(false);
+
+    const saved = JSON.parse(readFileSync(sessionPath, "utf8")) as {
+      roomId: string;
+      bridgePubKey: string;
+    };
+    const clientKeys = generateX25519KeyPair();
+    const clientAes = deriveSessionAesKey({
+      myPrivKey: clientKeys.privateKey,
+      peerPubKey: saved.bridgePubKey,
+      myPubKey: clientKeys.publicKey,
+      roomId: saved.roomId,
+    });
+
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: clientKeys.publicKey,
+    });
+    const snapFrame = await relay.waitForBridgeFrame<E2eEnvelope>(
+      (msg) => msg.type === "e2e",
+    );
+    const snapPlain = JSON.parse(
+      decryptE2eEnvelope({ aesKey: clientAes, envelope: snapFrame }),
+    ) as { kind: string };
+    expect(snapPlain.kind).toBe("snapshot");
+
+    const legit1 = await relay.sendEncryptedRpc<{ approvalId: string }>({
+      aesKey: clientAes,
+      roomId: saved.roomId,
+      seq: 1,
+      reqId: "legit-1",
+      method: "POST",
+      path: "/v1/demo-gate",
+      body: { repo: "legit-seq1" },
+    });
+    expect(legit1.status).toBe(202);
+
+    const attackerKeys = generateX25519KeyPair();
+    const attackerAes = deriveSessionAesKey({
+      myPrivKey: attackerKeys.privateKey,
+      peerPubKey: saved.bridgePubKey,
+      myPubKey: attackerKeys.publicKey,
+      roomId: saved.roomId,
+    });
+    relay.sendToBridge({
+      type: "client_hello",
+      clientPublicKey: attackerKeys.publicKey,
+    });
+    relay.sendToBridge(
+      encryptE2eEnvelope({
+        aesKey: attackerAes,
+        roomId: saved.roomId,
+        sender: "client",
+        seq: 1,
+        plaintext: JSON.stringify({
+          kind: "rpc_request",
+          reqId: "attacker-1",
+          method: "POST",
+          path: "/v1/demo-gate",
+          body: { repo: "attacker-hijack" },
+        }),
+      }),
+    );
+
+    relay.sendToBridge({
+      type: "peer_state",
+      clientPublicKey: clientKeys.publicKey,
+      clientOnline: true,
+    });
+    relay.sendToBridge(
+      encryptE2eEnvelope({
+        aesKey: clientAes,
+        roomId: saved.roomId,
+        sender: "client",
+        seq: 1,
+        plaintext: JSON.stringify({
+          kind: "rpc_request",
+          reqId: "replay-1",
+          method: "POST",
+          path: "/v1/demo-gate",
+          body: { repo: "replayed-seq1" },
+        }),
+      }),
+    );
+
+    const snap2 = await relay.sendEncryptedRpc<{
+      pendingApprovals: Array<{ repo: string }>;
+    }>({
+      aesKey: clientAes,
+      roomId: saved.roomId,
+      seq: 2,
+      reqId: "legit-2",
+      method: "GET",
+      path: "/v1/snapshot",
+    });
+    expect(snap2.status).toBe(200);
+    expect(snap2.body.pendingApprovals).toHaveLength(1);
+    expect(snap2.body.pendingApprovals[0]?.repo).toBe("legit-seq1");
+
+    const persisted = JSON.parse(readFileSync(sessionPath, "utf8")) as {
+      clientPubKey?: string;
+    };
+    expect(persisted.clientPubKey).toBe(clientKeys.publicKey);
   });
 });
